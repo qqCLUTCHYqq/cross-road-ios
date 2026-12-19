@@ -40,6 +40,31 @@ async function contentManifestResponse() {
     return Response.json({...manifest,verified},{headers:{'Cache-Control':'no-store'}});
   } catch(error) { return new Response(error.message,{status:503}); }
 }
+async function readUncompressedBlock(response, expected) {
+  if (!Number.isSafeInteger(expected) || expected < 1 || expected > 1024 * 1024 || !response.body) {
+    await response.body?.cancel().catch(() => {});
+    throw Error('Invalid Content block size');
+  }
+  const reader = response.body.getReader();
+  const bytes = new Uint8Array(expected);
+  let received = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value.byteLength > expected - received) throw Error('Content range exceeds expected length');
+      bytes.set(value, received);
+      received += value.byteLength;
+    }
+    if (received !== expected) throw Error('Incomplete Content range');
+    return bytes.buffer;
+  } catch (error) {
+    void reader.cancel().catch(() => {});
+    throw error;
+  } finally {
+    reader.releaseLock();
+  }
+}
 async function contentBlockResponse(url) {
   try {
     const manifest = await getContentManifest();
@@ -62,8 +87,7 @@ async function contentBlockResponse(url) {
     if (response.status !== 206) { await response.body?.cancel(); throw Error('R2 range request HTTP '+response.status); }
     const range = response.headers.get('Content-Range');
     if (range !== 'bytes '+offset+'-'+end+'/'+file.size) { await response.body?.cancel(); throw Error('R2 returned an incorrect or inaccessible Content-Range'); }
-    const data = await response.arrayBuffer();
-    if (data.byteLength !== end-offset+1) throw Error('Incomplete Content range');
+    const data = await readUncompressedBlock(response, end-offset+1);
     const result = new Response(data,{headers:{'Content-Type':'application/octet-stream','Content-Length':String(data.byteLength),'Cache-Control':'public, max-age=86400'}});
     // Serialize writes to keep the persistent cache bounded, including concurrent clients.
     const copy = result.clone();
